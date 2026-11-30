@@ -38,7 +38,7 @@ jobs:
           New-Item -ItemType Directory -Force release | Out-Null
           Compress-Archive -Path "package\$name\*" -DestinationPath "release\$name.zip"
           $hash = (Get-FileHash "release\$name.zip" -Algorithm SHA256).Hash.ToLower()
-          [IO.File]::WriteAllText("$PWDelease\SHA256SUMS", "$hash  $name.zip`n")
+          [IO.File]::WriteAllText("$PWD\release\SHA256SUMS", "$hash  $name.zip`n")
       - uses: actions/upload-artifact@v7
         with:
           name: rtx3050-tool
