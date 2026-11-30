@@ -34,7 +34,7 @@ jobs:
           .\app\Build.ps1 -Version $version
           $name = "rtx3050-tool-$(if ($version -eq '0.0.0') { 'dev' } else { "v$version" })"
           New-Item -ItemType Directory -Force "package\$name" | Out-Null
-          Copy-Item dist\Row16Monitor.exe, tools\Set-Row16.ps1, tools\row16_revert.reg, README.md, LICENSE "package\$name"
+          Copy-Item dist\EffClockMonitor.exe, dist\effclock.exe, tools\Set-Row16.ps1, tools\row16_revert.reg, README.md, LICENSE "package\$name"
           New-Item -ItemType Directory -Force release | Out-Null
           Compress-Archive -Path "package\$name\*" -DestinationPath "release\$name.zip"
           $hash = (Get-FileHash "release\$name.zip" -Algorithm SHA256).Hash.ToLower()

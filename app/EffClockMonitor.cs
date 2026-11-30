@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Pieter (SkatterBencher) <pieter@skatterbencher.com>
 //
-// RTX 3050 row 16 monitor. Telemetry is read-only (NvAPI, NVML, uP9512R register reads). Changing row 16 is done by
+// RTX 3050 effective clock monitor and logger. Telemetry is read-only (NvAPI, NVML, uP9512R register reads).
+// START LOG records the samples to logs\*.csv (Cli.cs builds the console tool, effclock.exe). Changing row 16 is done by
 // Set-Row16.ps1 (next to the exe, or in ..\tools) in its own console, with its confirmation and verification.
 // Build: Build.ps1 (C# 5, .NET Framework compiler shipped with Windows).
 // Only for the EVGA GeForce RTX 3050 XC GAMING (08G-P5-3553-KR): I2C port 2 / address 0x25, power channel 18, VBIOS 94.06.37.00.ed row 16 offset.
@@ -22,14 +23,14 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
-namespace Row16Monitor
+namespace EffClockMonitor
 {
     sealed class Channel { public int Index; public uint Rail; public double W, A, V; }
 
     sealed class Sample
     {
         public double SetMhz, EffMhz, XbarSet, XbarEff, VideoSet, VideoEff, DriverV = double.NaN, BoardW = double.NaN;
-        public ulong Mask; public uint Decrease;
+        public ulong Mask; public uint Decrease; public bool MaskValid, DecreaseValid;
         public double[] Temps = new double[9];
         public List<Channel> Channels = new List<Channel>();
         public int Faults = -1, PhaseOcl = -1, Iout = -1; public double Vout = double.NaN;
@@ -58,11 +59,13 @@ namespace Row16Monitor
         [DllImport("nvml.dll")] static extern int nvmlDeviceGetHandleByIndex_v2(uint i, out IntPtr d);
         [DllImport("nvml.dll")] static extern int nvmlDeviceGetCurrentClocksThrottleReasons(IntPtr d, out ulong r);
         [DllImport("nvml.dll")] static extern int nvmlDeviceGetPowerUsage(IntPtr d, out uint mw);
+        [DllImport("nvml.dll")] static extern int nvmlSystemGetDriverVersion(StringBuilder text, uint length);
+        [DllImport("nvml.dll")] static extern int nvmlDeviceGetVbiosVersion(IntPtr d, StringBuilder text, uint length);
 
         static IntPtr gpu, dev, regBuf, dataBuf;
         // 08G-P5-3553-KR: the voltage controller bus and address, power channels and VBIOS offsets are specific to this board.
         const uint DeviceId = 0x250710DE, SubsystemId = 0x35533842;
-        public static bool Supported; public static string CardId = "";
+        public static bool Supported; public static string CardId = "", Driver = "", Vbios = "";
         static BufFn clocks, volts, therm, pmStatus; static WordFn decrease; static I2cFn i2c;
         static int thermMask; static uint pmMask; static readonly uint[] rails = new uint[32]; static bool vrm, open;
 
@@ -103,6 +106,9 @@ namespace Row16Monitor
             if (nvmlInit_v2() != 0 || nvmlDeviceGetHandleByIndex_v2(0, out dev) != 0) throw new Exception("NVML init failed");
             if (regBuf == IntPtr.Zero) { regBuf = Marshal.AllocHGlobal(1); dataBuf = Marshal.AllocHGlobal(1); }
             open = true;
+            StringBuilder text = new StringBuilder(96);
+            Driver = nvmlSystemGetDriverVersion(text, 96) == 0 ? text.ToString() : "";
+            Vbios = nvmlDeviceGetVbiosVersion(dev, text, 96) == 0 ? text.ToString() : "";
             vrm = Supported && i2c != null && Register(0x28) == 0x2B && Register(0x27) == 0;
         }
         // One register read; the only byte sent to the controller is the register address. 0x3B may clear when read.
@@ -125,8 +131,8 @@ namespace Row16Monitor
             s.XbarSet = U(c, 12) / 1000.0; s.XbarEff = U(c, 288) / 1000.0;
             s.VideoSet = U(c, 4 + 8 * 21) / 1000.0; s.VideoEff = U(c, 260 + 28 * 21) / 1000.0;
             byte[] v = Buf(76, 76u | (1u << 16)); if (volts(gpu, v) == 0) s.DriverV = U(v, 40) / 1000000.0;
-            nvmlDeviceGetCurrentClocksThrottleReasons(dev, out s.Mask);
-            uint x; if (decrease != null && decrease(gpu, out x) == 0) s.Decrease = x;
+            s.MaskValid = nvmlDeviceGetCurrentClocksThrottleReasons(dev, out s.Mask) == 0;
+            uint x; if (decrease != null && decrease(gpu, out x) == 0) { s.Decrease = x; s.DecreaseValid = true; }
             uint mw; if (nvmlDeviceGetPowerUsage(dev, out mw) == 0) s.BoardW = mw / 1000.0;
             for (int i = 0; i < 9; i++) s.Temps[i] = double.NaN;
             byte[] t = Buf(168, 168u | (2u << 16)); BitConverter.GetBytes(thermMask).CopyTo(t, 4);
@@ -164,6 +170,114 @@ namespace Row16Monitor
         }
     }
 
+    // CSV recorder, used by the poll thread and the UI thread. Each row is forced to disk so that it survives a hang.
+    // An empty cell means the value was not read; it never means zero.
+    static class Recorder
+    {
+        static readonly object gate = new object();
+        static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+        static FileStream file; static StreamWriter writer; static List<int> channels; static Stopwatch clock; static int columns;
+        static readonly List<string[]> pending = new List<string[]>();     // events that arrived before the header
+        public static string FilePath = "", Error = ""; public static int Rows;
+        public static volatile string Label = "";                           // names the current segment of a session
+        public static bool Active { get { lock (gate) return writer != null; } }
+
+        public static void Start(string folder)
+        {
+            StartFile(Path.Combine(folder, "effclock_" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", Inv) + ".csv"));
+        }
+        // Never overwrites an existing file.
+        public static void StartFile(string path)
+        {
+            lock (gate)
+            {
+                Stop();
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                FilePath = path;
+                file = new FileStream(FilePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+                writer = new StreamWriter(file, new UTF8Encoding(false));
+                channels = null; pending.Clear(); Rows = 0; Error = ""; clock = Stopwatch.StartNew();
+            }
+        }
+        public static void Stop()
+        {
+            lock (gate)
+            {
+                // A log that never got a sample still records what happened.
+                if (writer != null && channels == null && pending.Count > 0) Header(new List<int>());
+                Close();
+            }
+        }
+        static void Close()
+        {
+            if (writer == null) return;
+            try { writer.Dispose(); } catch (Exception e) { Error = e.Message; }
+            writer = null; file = null;
+        }
+        static string Q(string text) { return "\"" + (text ?? "").Replace("\"", "\"\"").Replace('\r', ' ').Replace('\n', ' ') + "\""; }
+        static string N(double v) { return double.IsNaN(v) ? "" : v.ToString("0.######", Inv); }
+        static string Hx(int v) { return v < 0 ? "" : "0x" + v.ToString("X2"); }
+        static string Now() { return DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss.fffzzz", Inv); }
+        static void Put(IEnumerable<string> cells)
+        {
+            if (writer == null) return;
+            try { writer.WriteLine(string.Join(",", cells)); writer.Flush(); file.Flush(true); }
+            catch (Exception e) { Error = e.Message; Close(); }
+        }
+        // Written once, before the first data row, because the power channels differ between cards.
+        static void Header(List<int> found)
+        {
+            channels = found;
+            List<string> h = new List<string> { "time", "elapsed_s", "event", "label", "card", "driver", "vbios", "row16_w", "mvolt",
+                "gpc_set_mhz", "gpc_eff_mhz", "eff_set_pct", "xbar_set_mhz", "xbar_eff_mhz", "video_set_mhz", "video_eff_mhz",
+                "driver_v", "board_w_reported", "nvml_reasons", "nvapi_perf_decrease" };
+            foreach (string name in Program.FlagNames)
+                h.Add("flag_" + string.Join("_", name.Split(new[] { ' ', '/' }, StringSplitOptions.RemoveEmptyEntries)).ToLowerInvariant());
+            for (int i = 0; i < 9; i++) h.Add(i == 0 ? "temp_gpu_c" : i == 1 ? "temp_hotspot_c" : "temp_ch" + i + "_c");
+            h.AddRange(new[] { "vrm_reg_3b", "vrm_reg_35", "vrm_iout_raw", "vrm_vout_v" });
+            foreach (int c in channels) h.AddRange(new[] { "ch" + c + "_w", "ch" + c + "_a", "ch" + c + "_v" });
+            columns = h.Count; Put(h);
+            foreach (string[] e in pending) PutEvent(e);
+            pending.Clear();
+        }
+        public static void Write(Sample s, string[] context, double row16)
+        {
+            lock (gate)
+            {
+                if (writer == null) return;
+                if (channels == null) { List<int> found = new List<int>(); foreach (Channel c in s.Channels) found.Add(c.Index); Header(found); }
+                List<string> r = new List<string> { Now(), N(clock.Elapsed.TotalSeconds), "", Q(Label),
+                    Q(context[0]), Q(context[1]), Q(context[2]), N(row16), Q(context[3]),
+                    N(s.SetMhz), N(s.EffMhz), s.SetMhz > 0 ? N(100 * s.EffMhz / s.SetMhz) : "", N(s.XbarSet), N(s.XbarEff), N(s.VideoSet), N(s.VideoEff),
+                    N(s.DriverV), N(s.BoardW), s.MaskValid ? "0x" + s.Mask.ToString("X") : "", s.DecreaseValid ? "0x" + s.Decrease.ToString("X") : "" };
+                bool[] f = Program.Flags(s);
+                for (int i = 0; i < f.Length; i++) { bool known = i < 11 ? s.MaskValid : i == 11 ? s.DecreaseValid : s.Faults >= 0; r.Add(known ? (f[i] ? "1" : "0") : ""); }
+                foreach (double t in s.Temps) r.Add(N(t));
+                r.AddRange(new[] { Hx(s.Faults), Hx(s.PhaseOcl), s.Iout < 0 ? "" : s.Iout.ToString(Inv), N(s.Vout) });
+                foreach (int index in channels)
+                {
+                    Channel c = s.Channels.Find(delegate(Channel x) { return x.Index == index; });
+                    r.AddRange(c == null ? new[] { "", "", "" } : new[] { N(c.W), N(c.A), N(c.V) });
+                }
+                Put(r); Rows++;
+            }
+        }
+        static void PutEvent(string[] e)
+        {
+            string[] r = new string[columns]; r[0] = e[0]; r[1] = e[1]; r[2] = Q(e[2]); r[3] = Q(e[3]); Put(r); Rows++;
+        }
+        // A row with only the time and a message: read failures and row 16 changes.
+        public static void Event(string text)
+        {
+            lock (gate)
+            {
+                if (writer == null) return;
+                string[] e = { Now(), N(clock.Elapsed.TotalSeconds), text, Label };
+                if (channels == null) pending.Add(e); else PutEvent(e);
+            }
+        }
+    }
+
     sealed class Series { public string Name; public Brush Color; public List<double> Values = new List<double>(); public bool Dashed; }
 
     sealed class Plot : FrameworkElement
@@ -172,6 +286,9 @@ namespace Row16Monitor
         public string Title = "", Unit = "";
         public double MinSpan = 1, Step = 1;
         public double Limit = double.NaN;
+        public bool ShowRatio;                               // hover box: second series as a share of the first
+        internal double HoverX = double.NaN;                // mouse position over the plot, NaN when outside
+        readonly List<DateTime> times = new List<DateTime>();
         public readonly List<Series> All = new List<Series>();
         static readonly Typeface Face = new Typeface("Consolas");
         static Brush B(string hex) { SolidColorBrush b = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex)); b.Freeze(); return b; }
@@ -180,9 +297,46 @@ namespace Row16Monitor
         public void Push(params double[] values)
         {
             for (int i = 0; i < All.Count; i++) { All[i].Values.Add(values[i]); if (All[i].Values.Count > Points) All[i].Values.RemoveAt(0); }
+            times.Add(DateTime.Now); if (times.Count > Points) times.RemoveAt(0);
             InvalidateVisual();
         }
-        public void Reset() { foreach (Series s in All) s.Values.Clear(); InvalidateVisual(); }
+        public void Reset() { foreach (Series s in All) s.Values.Clear(); times.Clear(); InvalidateVisual(); }
+        protected override void OnMouseMove(System.Windows.Input.MouseEventArgs e) { base.OnMouseMove(e); HoverX = e.GetPosition(this).X; InvalidateVisual(); }
+        protected override void OnMouseLeave(System.Windows.Input.MouseEventArgs e) { base.OnMouseLeave(e); HoverX = double.NaN; InvalidateVisual(); }
+        // The sample nearest the mouse: a cursor line, a dot on each trace and a box with the time and values.
+        void Hover(DrawingContext dc, Rect area, double lo, double hi)
+        {
+            if (double.IsNaN(HoverX) || times.Count == 0 || HoverX < area.Left || HoverX > area.Right) return;
+            double spacing = area.Width / (Points - 1);
+            int i = times.Count - 1 - (int)Math.Round((area.Right - HoverX) / spacing);
+            if (i < 0 || i >= times.Count) return;
+            double x = area.Right - (times.Count - 1 - i) * spacing;
+            dc.DrawLine(new Pen(B("#8FA6B5"), 1), new Point(x, area.Top), new Point(x, area.Bottom));
+            List<string> lines = new List<string> { times[i].ToString("HH:mm:ss.f", CultureInfo.InvariantCulture) };
+            List<Brush> colors = new List<Brush> { B("#8FA6B5") };
+            foreach (Series s in All)
+            {
+                double v = s.Values[i];
+                lines.Add(string.Format(CultureInfo.InvariantCulture, "{0,-8}{1,8} {2}", s.Name, double.IsNaN(v) ? "-" : v.ToString(Step < 1 ? "0.000" : "0.0", CultureInfo.InvariantCulture), Unit));
+                colors.Add(s.Color);
+                if (!double.IsNaN(v)) dc.DrawEllipse(s.Color, null, new Point(x, area.Bottom - (v - lo) / (hi - lo) * area.Height), 3, 3);
+            }
+            if (ShowRatio && All.Count > 1 && All[0].Values[i] > 0 && !double.IsNaN(All[1].Values[i]))
+            {
+                lines.Add(string.Format(CultureInfo.InvariantCulture, "{0,-8}{1,8:0.0} %", All[1].Name + "/" + All[0].Name, 100 * All[1].Values[i] / All[0].Values[i]));
+                colors.Add(B("#EAF4FA"));
+            }
+            double width = 0; List<FormattedText> text = new List<FormattedText>();
+            for (int n = 0; n < lines.Count; n++)
+            {
+                FormattedText f = new FormattedText(lines[n], CultureInfo.InvariantCulture, FlowDirection.LeftToRight, Face, 13, colors[n]);
+                text.Add(f); width = Math.Max(width, f.WidthIncludingTrailingWhitespace);
+            }
+            Rect box = new Rect(x + 10, area.Top + 4, width + 14, 16 * lines.Count + 8);
+            if (box.Right > area.Right) box.X = x - 10 - box.Width;
+            dc.DrawRectangle(B("#EE05080A"), new Pen(B("#39505C"), 1), box);
+            for (int n = 0; n < text.Count; n++) dc.DrawText(text[n], new Point(box.X + 7, box.Y + 4 + 16 * n));
+        }
         void Text(DrawingContext dc, string text, Brush brush, double x, double y, bool right)
         {
             FormattedText f = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, Face, 11, brush);
@@ -195,7 +349,8 @@ namespace Row16Monitor
             dc.DrawRectangle(B("#0A0E12"), new Pen(B("#233039"), 1), area);
             double lo = double.MaxValue, hi = double.MinValue;
             foreach (Series s in All) foreach (double v in s.Values) if (!double.IsNaN(v)) { lo = Math.Min(lo, v); hi = Math.Max(hi, v); }
-            if (!double.IsNaN(Limit)) { lo = Math.Min(lo, Limit); hi = Math.Max(hi, Limit); }
+            bool showLimit = !double.IsNaN(Limit) && Limit <= Math.Max(100, 2 * hi);
+            if (showLimit) { lo = Math.Min(lo, Limit); hi = Math.Max(hi, Limit); }
             if (lo > hi) { lo = 0; hi = MinSpan; }
             lo = Math.Floor(lo / Step) * Step; hi = Math.Ceiling(hi / Step) * Step;
             if (hi - lo < MinSpan) hi = lo + MinSpan;
@@ -217,7 +372,8 @@ namespace Row16Monitor
                 Text(dc, label, s.Color, x, 2, true); x -= label.Length * 6.1 + 16;
             }
             dc.PushClip(new RectangleGeometry(area));
-            if (!double.IsNaN(Limit))
+            if (!double.IsNaN(Limit) && !showLimit) Text(dc, "row16 " + Limit.ToString("0.0", CultureInfo.InvariantCulture) + " (off scale)", B("#FF5A4E"), area.Left + 4, area.Top + 2, false);
+            if (showLimit)
             {
                 Pen p = new Pen(B("#FF5A4E"), 1.2) { DashStyle = DashStyles.Dash };
                 double y = area.Bottom - (Limit - lo) / (hi - lo) * area.Height;
@@ -240,6 +396,7 @@ namespace Row16Monitor
                 dc.DrawGeometry(null, new Pen(s.Color, 1.3), g);
             }
             dc.Pop();
+            Hover(dc, area, lo, hi);
         }
     }
 
@@ -258,8 +415,12 @@ namespace Row16Monitor
   <Grid Margin='8'>
     <Grid.RowDefinitions><RowDefinition Height='Auto'/><RowDefinition Height='Auto'/><RowDefinition Height='*'/><RowDefinition Height='Auto'/></Grid.RowDefinitions>
     <DockPanel Margin='3,0,3,4'>
-      <TextBlock x:Name='Badge' DockPanel.Dock='Right' FontSize='15' FontWeight='Bold' VerticalAlignment='Center' Text='INIT'/>
-      <StackPanel><TextBlock FontSize='17' FontWeight='Bold' Foreground='#EAF4FA' Text='RTX3050 // ROW16 MONITOR'/><TextBlock x:Name='Id' Style='{StaticResource Key}' Text='checking card...'/><TextBlock Foreground='#FFC247' FontSize='11' Text='FOR THE EVGA GeForce RTX 3050 XC GAMING (08G-P5-3553-KR) ONLY'/><TextBlock x:Name='Settings' Style='{StaticResource Key}'/></StackPanel>
+      <StackPanel DockPanel.Dock='Right' VerticalAlignment='Center'>
+        <TextBlock x:Name='Badge' FontSize='15' FontWeight='Bold' HorizontalAlignment='Right' Text='INIT'/>
+        <Button x:Name='Log' Content='START LOG' HorizontalAlignment='Right' Margin='0,4,0,2'/>
+        <TextBlock x:Name='LogInfo' Style='{StaticResource Key}' HorizontalAlignment='Right' Text=' '/>
+      </StackPanel>
+      <StackPanel><TextBlock FontSize='17' FontWeight='Bold' Foreground='#EAF4FA' Text='RTX3050 // EFFCLOCK MONITOR'/><TextBlock x:Name='Id' Style='{StaticResource Key}' Text='checking card...'/><TextBlock Foreground='#FFC247' FontSize='11' Text='FOR THE EVGA GeForce RTX 3050 XC GAMING (08G-P5-3553-KR) ONLY'/><TextBlock x:Name='Settings' Style='{StaticResource Key}'/></StackPanel>
     </DockPanel>
     <UniformGrid x:Name='Strip' Grid.Row='1' Rows='1'/>
     <Grid Grid.Row='2'>
@@ -289,16 +450,19 @@ namespace Row16Monitor
         static readonly Queue<bool[]> flagHistory = new Queue<bool[]>();
         static readonly DateTime[] lastSeen = new DateTime[32];
         static volatile bool paused, quit, rowRequested = true;
+        static double row16 = double.NaN; static volatile string settings = ""; static int settingsBusy;
+        internal static string LogFolder { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logs"); } }
+        static string[] Context() { return new[] { Gpu.CardId, Gpu.Driver, Gpu.Vbios, settings }; }
         static Process job;
         static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
         static Brush Hex(string h) { return (Brush)new BrushConverter().ConvertFromString(h); }
         static string F(double v, string format) { return double.IsNaN(v) ? "-" : v.ToString(format, Inv); }
 
-        // name, source, bit
-        static readonly string[] FlagNames = { "nvml  IDLE", "nvml  APP_CLOCKS", "nvml  SW_POWER_CAP", "nvml  HW_SLOWDOWN", "nvml  SYNC_BOOST", "nvml  SW_THERMAL", "nvml  HW_THERMAL",
+        // source and name
+        internal static readonly string[] FlagNames = { "nvml  IDLE", "nvml  APP_CLOCKS", "nvml  SW_POWER_CAP", "nvml  HW_SLOWDOWN", "nvml  SYNC_BOOST", "nvml  SW_THERMAL", "nvml  HW_THERMAL",
             "nvml  HW_POWER_BRAKE", "nvml  DISPLAY_CLOCK", "nvml  BOARD_LIMIT", "nvml  RELIABILITY", "nvapi THERMAL_PROTECT", "vrm   CHANNEL_OCL", "vrm   TOTAL_OCP", "vrm   OTP/OVP/UVP" };
 
-        static bool[] Flags(Sample s)
+        internal static bool[] Flags(Sample s)
         {
             bool[] f = new bool[FlagNames.Length];
             for (int i = 0; i < 11; i++) f[i] = (s.Mask & (1UL << i)) != 0;
@@ -319,7 +483,7 @@ namespace Row16Monitor
                 p.Children.Add(value); readouts[name] = value;
                 strip.Children.Add(new Border { Child = p, Style = (Style)((Grid)root).Resources["Panel"] });
             }
-            clockPlot = new Plot { Title = "GPC CLOCK", Unit = "MHz", MinSpan = 500, Step = 250 };
+            clockPlot = new Plot { Title = "GPC CLOCK", Unit = "MHz", MinSpan = 500, Step = 250, ShowRatio = true };
             clockPlot.Add("set", "#7C93A3"); clockPlot.Add("eff", "#7CFF6B");
             powerPlot = new Plot { Title = "POWER CHANNEL 18", Unit = "W", MinSpan = 20, Step = 5 };
             powerPlot.Add("ch18", "#FFC247");
@@ -380,7 +544,7 @@ namespace Row16Monitor
             powerPlot.Limit = watts;
         }
 
-        static string MVoltSettings()
+        internal static string MVoltSettings()
         {
             try
             {
@@ -410,18 +574,24 @@ namespace Row16Monitor
                 try
                 {
                     if (!open) { Gpu.Open(); open = true; rowRequested = true; }
-                    if (rowRequested) { double row = Gpu.Row16(); rowRequested = false; ui.BeginInvoke(new Action(delegate { ShowCard(); ShowRow16(row); })); }
+                    if (rowRequested) { double row = Gpu.Row16(); row16 = row; rowRequested = false; ui.BeginInvoke(new Action(delegate { ShowCard(); ShowRow16(row); })); }
                     Sample s = Gpu.Read();
+                    Recorder.Write(s, Context(), row16);
                     ui.BeginInvoke(new Action(delegate { if (!paused) Show(s); }));
-                    if (DateTime.Now >= nextSettings)
+                    if (DateTime.Now >= nextSettings && Interlocked.CompareExchange(ref settingsBusy, 1, 0) == 0)
                     {
-                        nextSettings = DateTime.Now.AddSeconds(10); string text = MVoltSettings();
-                        ui.BeginInvoke(new Action(delegate { Find<TextBlock>("Settings").Text = text; }));
+                        nextSettings = DateTime.Now.AddSeconds(10);
+                        ThreadPool.QueueUserWorkItem(delegate
+                        {
+                            string text = MVoltSettings(); settings = text; Interlocked.Exchange(ref settingsBusy, 0);
+                            ui.BeginInvoke(new Action(delegate { Find<TextBlock>("Settings").Text = text; }));
+                        });
                     }
                 }
                 catch (Exception e)
                 {
                     open = false; string message = e.Message;
+                    Recorder.Event("GPU read failed: " + message);
                     ui.BeginInvoke(new Action(delegate { Find<TextBlock>("Badge").Text = "NO GPU DATA"; Find<TextBlock>("Status").Text = "GPU read failed: " + message + "  (retrying)"; }));
                     Thread.Sleep(2000);
                 }
@@ -444,14 +614,36 @@ namespace Row16Monitor
         static void ChangeRow16(string text)
         {
             double watts; string script = FindScript(); TextBlock status = Find<TextBlock>("Status");
-            if (!double.TryParse(text, NumberStyles.Float, Inv, out watts) || watts < 33 || watts > 50) { status.Text = "Enter a row 16 value from 33 to 50 W (use a dot for decimals)."; return; }
+            if (!double.TryParse(text, NumberStyles.Float, Inv, out watts) || !(watts >= 33 && watts <= 4294967)) { status.Text = "Enter a row 16 value of 33 W or more (use a dot for decimals)."; return; }
             if (script == null) { status.Text = "Set-Row16.ps1 not found next to the exe or in ..\\tools."; return; }
             string arguments = "/c powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" -Watts " + watts.ToString(Inv) + " & pause";
-            paused = true;
+            Recorder.Event("row 16 change started: " + watts.ToString(Inv) + " W requested");
+            row16 = double.NaN; paused = true;
             job = Process.Start(new ProcessStartInfo("cmd.exe", arguments) { UseShellExecute = false });
             Find<Button>("Apply").IsEnabled = Find<Button>("Stock").IsEnabled = false;
             Find<TextBlock>("Badge").Text = "CHANGING ROW 16"; Find<TextBlock>("Badge").Foreground = Hex("#FFC247");
             status.Text = "Answer in the console window; press a key there when it finishes. Telemetry is paused.";
+        }
+
+        static void ToggleLog()
+        {
+            if (Recorder.Active) Recorder.Stop();
+            else
+            {
+                try { Recorder.Start(LogFolder); }
+                catch (Exception e) { Recorder.Error = e.Message; }
+            }
+            ShowLog();
+        }
+        static void ShowLog()
+        {
+            bool active = Recorder.Active;
+            Find<Button>("Log").Content = active ? "STOP LOG" : "START LOG";
+            string name = Recorder.FilePath.Length == 0 ? "" : "logs\\" + Path.GetFileName(Recorder.FilePath);
+            TextBlock info = Find<TextBlock>("LogInfo");
+            info.Text = Recorder.Error.Length > 0 ? "log error: " + Recorder.Error
+                : active ? "REC " + name + "  " + Recorder.Rows + " rows" : name.Length > 0 ? "saved " + name : " ";
+            info.Foreground = Hex(Recorder.Error.Length > 0 || active ? "#FF5A4E" : "#5E7280");
         }
 
         static void Snapshot(string path)
@@ -473,16 +665,18 @@ namespace Row16Monitor
             {
                 BuildUi();
                 if (args.Length == 2 && args[0] == "--snapshot") { Snapshot(args[1]); return 0; }
-                Window window = new Window { Title = "RTX3050 // ROW16 MONITOR", Content = root, Width = 1296, Height = 880, MinWidth = 1100, MinHeight = 720,
+                Window window = new Window { Title = "RTX3050 // EFFCLOCK MONITOR", Content = root, Width = 1296, Height = 880, MinWidth = 1100, MinHeight = 720,
                     Background = Hex("#05080A"), WindowStartupLocation = WindowStartupLocation.CenterScreen };
                 if (window.Height > SystemParameters.WorkArea.Height) window.WindowState = WindowState.Maximized;
                 Find<Button>("Apply").Click += delegate { ChangeRow16(Find<TextBox>("Target").Text); };
                 Find<Button>("Stock").Click += delegate { ChangeRow16("37.5"); };
+                Find<Button>("Log").Click += delegate { ToggleLog(); };
                 DispatcherTimer watch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
                 watch.Tick += delegate
                 {
+                    ShowLog();
                     if (job == null || !job.HasExited) return;
-                    job = null; paused = false; rowRequested = true;
+                    job = null; Recorder.Event("row 16 job closed"); paused = false; rowRequested = true;
                     foreach (Plot p in new[] { clockPlot, powerPlot, voltPlot, tempPlot }) p.Reset();
                     flagHistory.Clear();
                     Find<Button>("Apply").IsEnabled = Find<Button>("Stock").IsEnabled = true;
@@ -490,14 +684,14 @@ namespace Row16Monitor
                 };
                 Thread poller = new Thread(delegate() { Poll(window.Dispatcher); }) { IsBackground = true };
                 window.Loaded += delegate { poller.Start(); watch.Start(); };
-                window.Closed += delegate { quit = true; poller.Join(1500); };
+                window.Closed += delegate { quit = true; poller.Join(1500); Recorder.Stop(); };
                 new Application().Run(window);
                 return 0;
             }
             catch (Exception e)
             {
-                try { File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "companion-error.txt"), e.ToString()); } catch (Exception) { }
-                if (args.Length == 0) MessageBox.Show(e.Message, "Row16 monitor");
+                try { File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "effclock-error.txt"), e.ToString()); } catch (Exception) { }
+                if (args.Length == 0) MessageBox.Show(e.Message, "EffClock monitor");
                 return 1;
             }
         }

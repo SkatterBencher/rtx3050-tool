@@ -7,6 +7,8 @@
 .DESCRIPTION
   Row 16 (stock 37.5 W, sense channel 18) is a hardware threshold that causes the clock slowdown on this card. It may
   protect the core regulator: RAISING IT REMOVES MARGIN. Go up in small steps and watch current and temperatures.
+  There is no upper cap: any value that fits the 32-bit milliwatt field is accepted (the VBIOS uses 5001 W in other
+  rows that appear to be switched off). Values above 37.5 W ask for confirmation.
   Writes romOverride0C (checksum), 0D and 0E (row 16 rated and maximum) in the GPU's driver key; 37.5 removes them.
   Nothing is flashed. The value persists across reboots until you set 37.5. After the GPU restart, load your settings
   in mVolt+. Works only on the override read on 30 Nov 2026 (VBIOS 94.06.37.00.ed).
@@ -25,7 +27,6 @@
 param(
     [double]$Watts,                                    # omit to show the current state
     [switch]$DryRun,
-    [switch]$AllowAbove50,                             # required for values over 50 W
     [int]$SettleSeconds = 15
 )
 $ErrorActionPreference = 'Stop'
@@ -48,7 +49,7 @@ function New-Record([int]$offset, [byte[]]$data) {
     [byte[]]($version + [BitConverter]::GetBytes([uint32]$offset) + [byte]$data.Length + $data)
 }
 # The three records for a row 16 value. The image checksum is additive, so it follows from the change in the 8 bytes.
-function Get-Records([int]$mw) {
+function Get-Records([long]$mw) {
     $new = [BitConverter]::GetBytes([uint32]$mw); $old = [BitConverter]::GetBytes([uint32]$stockMw)
     $delta = 2 * (($new | Measure-Object -Sum).Sum - ($old | Measure-Object -Sum).Sum)
     $checksum = [byte]((($stockChecksum - $delta) % 256 + 256) % 256)
@@ -77,7 +78,7 @@ function Get-RegistryValue {
     if ($names -contains 'romOverride0D') {
         $d = $item.GetValue('romOverride0D')
         if ($d.Length -ne 14) { throw 'romOverride0D has an unexpected format. Nothing written.' }
-        $mw = [int][BitConverter]::ToUInt32($d, 10)
+        $mw = [long][BitConverter]::ToUInt32($d, 10)
     }
     $expected = Get-Records $mw
     if ($names.Count -ne $untouched.Count + $expected.Count) { throw "Unexpected override records: $($names -join ', '). Nothing written." }
@@ -114,11 +115,14 @@ public static class Rom {
 [Rom]::Read()
 '@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
+    # A failed read must return nothing, not stop the script: the revert below depends on it. Windows PowerShell turns
+    # the child's redirected error output into a terminating error under 'Stop'.
+    $ErrorActionPreference = 'Continue'
     $out = & powershell.exe -NoProfile -OutputFormat Text -EncodedCommand $encoded 2>$null | Select-Object -Last 1
     $parts = "$out" -split ' '
     if ($parts.Count -ne 3) { return $null }
     if ($parts[2] -ne $originalImage -or $parts[0] -ne $parts[1]) { return $null }
-    [int]$parts[0]
+    [long]$parts[0]
 }
 function Restart-Gpu {
     $device = @(Get-PnpDevice -Class Display -PresentOnly | Where-Object InstanceId -like 'PCI\VEN_10DE&DEV_2507*')
@@ -127,7 +131,7 @@ function Restart-Gpu {
     & pnputil.exe /restart-device $device[0].InstanceId | Out-Host
     Start-Sleep -Seconds $SettleSeconds
 }
-function Set-Registry([int]$mw) {
+function Set-Registry([long]$mw) {
     $records = Get-Records $mw
     if ($mw -eq $stockMw) { foreach ($n in 'romOverride0D', 'romOverride0E') { Remove-ItemProperty $path -Name $n -ErrorAction SilentlyContinue } }
     # Row records first, checksum last.
@@ -142,10 +146,9 @@ Write-Host "row 16 in registry : $(Format-Watts $registry)"
 Write-Host "row 16 running     : $(Format-Watts $running)"
 if (-not $PSBoundParameters.ContainsKey('Watts')) { return }
 
-$target = [int][math]::Round($Watts * 1000)
+if (-not ($Watts -ge 0 -and $Watts -le 4294967)) { throw 'The VBIOS field holds at most 4294967 W.' }
+$target = [long][math]::Round($Watts * 1000)
 if ($target -lt 33000) { throw 'Use at least 33 W (row 17 is 32.5 W and row 16 should stay above it).' }
-if ($target -gt 50000 -and -not $AllowAbove50) { throw 'Above 50 W needs -AllowAbove50.' }
-if ($target -gt 100000) { throw 'Above 100 W is refused.' }
 Write-Host "target             : $(Format-Watts $target)"
 (Get-Records $target).GetEnumerator() | ForEach-Object { Write-Host "  $($_.Key) = $(Get-Hex $_.Value)" }
 if ($target -eq $stockMw) { Write-Host '  romOverride0D and 0E are removed' }
@@ -158,7 +161,7 @@ $load = Get-Process furmark -ErrorAction SilentlyContinue
 if ($load) { throw 'Close FurMark first.' }
 if ($target -gt $stockMw) {
     Write-Host 'This RAISES a hardware limit that may protect the core regulator.' -ForegroundColor Yellow
-    if ((Read-Host 'Type YES to continue') -cne 'YES') { Write-Host 'Nothing changed.'; return }
+    if ((Read-Host "Type YES to set row 16 to $(Format-Watts $target)") -cne 'YES') { Write-Host 'Nothing changed.'; return }
 }
 $backupDir = Join-Path $PSScriptRoot 'vbios\backups'
 New-Item -ItemType Directory -Force $backupDir | Out-Null

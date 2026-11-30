@@ -45,7 +45,8 @@ observation; no logs were captured for it.
 
 Row numbers, limits, offsets and I2C addresses differ between cards. The scripts refuse other cards on purpose.
 
-1. Log set against effective clock and every limiter flag (`research/Log-Timeline.ps1`).
+1. Log set against effective clock and every limiter flag (`effclock log` or `run`, or `research/Log-Timeline.ps1`,
+   which also steps through FurMark resolutions). `effclock summary` compares the logs.
 2. Find a steady load that throttles and a similar one that does not (`research/Test-ClockPulse.ps1`).
 3. Read the power channels under both (`research/Read-Power.ps1`).
 4. Match channels to VBIOS power rows with the
