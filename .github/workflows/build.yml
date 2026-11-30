@@ -1,0 +1,66 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Parse all PowerShell scripts
+        shell: powershell
+        run: |
+          $bad = 0
+          Get-ChildItem -Recurse -Filter *.ps1 | ForEach-Object {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
+            if ($errors.Count) { $bad++; Write-Host "$($_.Name): $($errors[0].Message)" }
+          }
+          if ($bad) { exit 1 }
+      - name: Build and package
+        shell: powershell
+        run: |
+          $version = if ($env:GITHUB_REF -match '^refs/tags/v(\d+\.\d+\.\d+)$') { $Matches[1] }
+                     elseif ($env:GITHUB_REF -like 'refs/tags/*') { throw 'Release tags must look like v1.2.3.' }
+                     else { '0.0.0' }
+          .\app\Build.ps1 -Version $version
+          $name = "rtx3050-tool-$(if ($version -eq '0.0.0') { 'dev' } else { "v$version" })"
+          New-Item -ItemType Directory -Force "package\$name" | Out-Null
+          Copy-Item dist\Row16Monitor.exe, tools\Set-Row16.ps1, tools\row16_revert.reg, README.md, LICENSE "package\$name"
+          New-Item -ItemType Directory -Force release | Out-Null
+          Compress-Archive -Path "package\$name\*" -DestinationPath "release\$name.zip"
+          $hash = (Get-FileHash "release\$name.zip" -Algorithm SHA256).Hash.ToLower()
+          Set-Content release\SHA256SUMS "$hash  $name.zip" -Encoding ascii
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rtx3050-tool
+          path: release/*
+          if-no-files-found: error
+
+  release:
+    # A version tag creates a draft release: review it on GitHub, then publish.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: rtx3050-tool
+          path: release
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes "For the EVGA GeForce RTX 3050 XC GAMING (08G-P5-3553-KR) only. Read the warning in the README before use. The executable is not code-signed; check it against SHA256SUMS."

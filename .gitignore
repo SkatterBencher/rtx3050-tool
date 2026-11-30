@@ -1,0 +1,13 @@
+# local data: measurements, firmware dumps, registry backups
+logs/
+vbios/
+selftest/
+archive/
+dist/
+*.exe
+*.rom
+*.reg
+!tools/row16_revert.reg
+__pycache__/
+release/
+package/
