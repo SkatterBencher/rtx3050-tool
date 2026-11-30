@@ -10,8 +10,8 @@ open questions: [`docs/findings.md`](docs/findings.md).
 **Result: setting row 16 to 45 W removes the effective clock throttle** on the author's card (stock is 37.5 W). The
 lowered-value test is logged in the findings; the 45 W result is the author's bench observation.
 
-> **Warning.** Everything here is specific to this card with VBIOS `94.06.37.00.ed`, an existing mVolt+ BIOS override, a
-> shunt mod and a uP9512R controller. Byte offsets, registry records and I2C addresses are hard-coded. The tools read the
+> **Warning.** Everything here is specific to this card with VBIOS `94.06.37.00.ed` and a uP9512R controller; the
+> measurements were made with a shunt mod. Byte offsets, registry records and I2C addresses are hard-coded. The tools read the
 > voltage regulator over I2C, so the board matters even among RTX 3050 cards. Raising row 16 removes a hardware limit
 > that may protect the regulator. You can damage hardware or end up with a GPU that does not start. No warranty.
 
@@ -40,9 +40,12 @@ powershell -ExecutionPolicy Bypass -File .\tools\Set-Row16.ps1 -Watts 40   # adm
 In a release, the two executables and `Set-Row16.ps1` sit in the same folder; keep them together. The executables are
 not code-signed: compare the download with `SHA256SUMS`.
 
-Readings are read-only. Changing row 16 writes to the GPU's driver registry key on top of mVolt+'s override (nothing is
-flashed); reload your mVolt+ settings afterwards. `-Watts 37.5` restores the original. If the GPU does not come back,
-boot into Safe Mode and import `row16_revert.reg` (check that its driver key number matches your system).
+Readings are read-only. Changing row 16 adds BIOS override records (`romOverrideNN`, the format mVolt+ uses) to the
+GPU's driver registry key; nothing is flashed. It works on the stock VBIOS and on top of existing records, which it
+keeps. `-Watts 37.5` restores the stock row value. If mVolt+ later changes or resets its BIOS override, set row 16 again.
+Reload your mVolt+ settings after a change. If the GPU does not come back, boot into Safe Mode, import
+`row16_revert.reg` and restart (check that its driver key number matches your system). It removes **every** override
+record, including mVolt+'s.
 
 There is **no upper cap** on the row 16 value; anything from 33 W that fits the VBIOS field is accepted. Values above
 stock ask for a typed `YES`. Nothing stops you from setting a value the regulator cannot survive.
