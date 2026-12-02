@@ -17,7 +17,7 @@ namespace EffClockMonitor
     {
         const string Usage = @"effclock: record and compare GPU effective clock telemetry (run from an administrator prompt)
 
-  effclock info                                   show the card, row 16, settings and one reading of everything
+  effclock info                                   show the card, limits, settings and one reading of everything
   effclock log [options]                          record until Ctrl+C or Q; any other key adds a mark
   effclock run [options] -- <program> [args]      record while a program (a load) runs
   effclock summary <log.csv> [more.csv ...]       compare saved logs, one column per label
@@ -55,10 +55,11 @@ Stop logging before changing row 16: an open driver connection can get in the wa
         static int Info()
         {
             Gpu.Open();
-            double row16 = Gpu.Row16(); Sample s = Gpu.Read();
-            Console.WriteLine("card    " + Gpu.CardId + (Gpu.Supported ? "" : "  (unsupported: no controller reads, no row 16 value)"));
+            Limits limits = Gpu.ReadLimits(); Sample s = Gpu.Read();
+            Console.WriteLine("card    " + Gpu.CardId + (Gpu.Supported ? "" : "  (unsupported: no controller reads, no row 13 / 16 values)"));
             Console.WriteLine("driver  " + Gpu.Driver + "    vbios " + Gpu.Vbios);
-            Console.WriteLine("row 16  " + N(row16, "0.0") + " W");
+            Console.WriteLine("row 13  {0} A core current limit   (channel 19 now {1} A)", N(limits.Row13A, "0.#"), N(s.Ch19A, "0.0"));
+            Console.WriteLine("row 16  {0} W threshold            (channel 18 now {1} W)", N(limits.Row16W, "0.0"), N(s.Ch18, "0.0"));
             Console.WriteLine(Program.MVoltSettings());
             Console.WriteLine("clocks  gpc {0} / {1}  xbar {2} / {3}  video {4} / {5} MHz (set / effective)",
                 N(s.SetMhz, "0"), N(s.EffMhz, "0"), N(s.XbarSet, "0"), N(s.XbarEff, "0"), N(s.VideoSet, "0"), N(s.VideoEff, "0"));
@@ -104,11 +105,11 @@ Stop logging before changing row 16: an open driver connection can get in the wa
             if (run && command.Count == 0) { Console.WriteLine(Usage); return 2; }
 
             // Open the GPU before starting a load, so that a failure does not leave one running unrecorded.
-            Gpu.Open(); double row16 = Gpu.Row16(); string settings = Program.MVoltSettings();
+            Gpu.Open(); Limits limits = Gpu.ReadLimits(); string settings = Program.MVoltSettings();
             Recorder.Label = label;
             if (output == null) Recorder.Start(Program.LogFolder); else Recorder.StartFile(output);
             Console.WriteLine("recording to " + Recorder.FilePath);
-            Console.WriteLine("row 16 " + N(row16, "0.0") + " W   " + settings);
+            Console.WriteLine("row 13 {0} A   row 16 {1} W   {2}", N(limits.Row13A, "0.#"), N(limits.Row16W, "0.0"), settings);
             Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e) { e.Cancel = true; stop = true; };
             bool keys = !run && !Console.IsInputRedirected;
             if (keys) Console.WriteLine("Q or Ctrl+C stops; any other key adds a mark.");
@@ -142,15 +143,15 @@ Stop logging before changing row 16: an open driver connection can get in the wa
                 }
                 try
                 {
-                    if (!open) { Gpu.Open(); open = true; row16 = Gpu.Row16(); Recorder.Event("GPU readable again"); }
+                    if (!open) { Gpu.Open(); open = true; limits = Gpu.ReadLimits(); Recorder.Event("GPU readable again"); }
                     Sample s = Gpu.Read();
-                    Recorder.Write(s, new[] { Gpu.CardId, Gpu.Driver, Gpu.Vbios, settings }, row16);
+                    Recorder.Write(s, new[] { Gpu.CardId, Gpu.Driver, Gpu.Vbios, settings }, limits);
                     if (!run && !Console.IsOutputRedirected && shown.ElapsedMilliseconds >= 500)
                     {
                         shown.Restart(); bool[] f = Program.Flags(s);
-                        Console.Write("\r{0,6:0}s  set {1,5} eff {2,5} MHz {3,6}%  ch18 {4,5} W  {5,5} V  hot {6,5} C  {7,-14}", total.Elapsed.TotalSeconds,
+                        Console.Write("\r{0,6:0}s  set {1,5} eff {2,5} MHz {3,6}%  ch18 {4,5} W  ch19 {8,5} A  {5,5} V  hot {6,5} C  {7,-14}", total.Elapsed.TotalSeconds,
                             N(s.SetMhz, "0"), N(s.EffMhz, "0"), s.SetMhz >= 1000 ? N(100 * s.EffMhz / s.SetMhz, "0.0") : "idle", N(s.Ch18, "0.0"),
-                            N(s.DriverV, "0.000"), N(s.Temps[1], "0.0"), f[3] || f[6] ? "HW SLOWDOWN" : f[2] ? "SW POWER CAP" : "");
+                            N(s.DriverV, "0.000"), N(s.Temps[1], "0.0"), f[3] || f[6] ? "HW SLOWDOWN" : f[2] ? "SW POWER CAP" : "", N(s.Ch19A, "0.0"));
                     }
                 }
                 catch (Exception e)
@@ -204,7 +205,9 @@ Stop logging before changing row 16: an open driver connection can get in the wa
             new[] { "thermal protect %", "flag_nvapi_thermal_protect", "share" }, new[] { "SW power cap %", "flag_nvml_sw_power_cap", "share" },
             new[] { "board limit %", "flag_nvml_board_limit", "share" }, new[] { "VRM channel OCL %", "flag_vrm_channel_ocl", "share" },
             new[] { "ch18 W median", "ch18_w", "median" }, new[] { "ch18 W max", "ch18_w", "max" }, new[] { "ch18 A max", "ch18_a", "max" },
-            new[] { "row 16 W", "row16_w", "max" }, new[] { "core V (driver)", "driver_v", "mean" }, new[] { "VOUT V (vrm)", "vrm_vout_v", "mean" },
+            new[] { "row 16 W", "row16_w", "max" },
+            new[] { "ch19 A median", "ch19_a", "median" }, new[] { "ch19 A max", "ch19_a", "max" }, new[] { "row 13 A", "row13_a", "max" },
+            new[] { "core V (driver)", "driver_v", "mean" }, new[] { "VOUT V (vrm)", "vrm_vout_v", "mean" },
             new[] { "IOUT raw", "vrm_iout_raw", "mean" }, new[] { "board W reported", "board_w_reported", "mean" },
             new[] { "hotspot C max", "temp_hotspot_c", "max" } };
 

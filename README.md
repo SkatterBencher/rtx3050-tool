@@ -7,13 +7,15 @@ Monitor, log and move the effective clock limit found while revisiting
 VBIOS power policy row 16, a hardware threshold that slows the core while the driver reports "HW thermal". Evidence and
 open questions: [`docs/findings.md`](docs/findings.md).
 
-**Result: setting row 16 to 45 W removes the effective clock throttle** on the author's card (stock is 37.5 W). The
-lowered-value test is logged in the findings; the 45 W result is the author's bench observation.
+**Result: raising row 16 removes most of the effective clock throttle** on the author's card (stock is 37.5 W). In the
+FurMark 1080p benchmark, the effective clock went from 74 % of the set clock at stock to 91 % at 45 W and 98 % at 50 W,
+and the score rose 15 % and 18 %. **45 W is the highest value that was stable**: see the findings.
 
 > **Warning.** Everything here is specific to this card with VBIOS `94.06.37.00.ed` and a uP9512R controller; the
 > measurements were made with a shunt mod. Byte offsets, registry records and I2C addresses are hard-coded. The tools read the
 > voltage regulator over I2C, so the board matters even among RTX 3050 cards. Raising row 16 removes a hardware limit
-> that may protect the regulator. You can damage hardware or end up with a GPU that does not start. No warranty.
+> that may protect the regulator. At 50 W the author's card failed 2 of 4 FurMark runs: the GPU dropped off the bus and
+> once Windows reset itself. You can damage hardware or end up with a GPU that does not start. No warranty.
 
 ## Layout
 
@@ -53,17 +55,26 @@ stock ask for a typed `YES`. Nothing stops you from setting a value the regulato
 If the driver reports the GPU as lost, restart Windows first: the script writes nothing while it cannot read the running
 VBIOS. The row 16 value stays set across the restart, so set it back before loading the GPU if you suspect it.
 
+If SW power cap stays active after raising row 16 while the effective clock matches the set clock, compare channel 19
+with row 13, the core current limit (NVVDD OCP in mVolt+). It is 135 A on the stock VBIOS, and resetting the BIOS
+override in mVolt+ returns it to that value. `Set-Row16.ps1` does not change it.
+
 ## Monitor
 
 `EffClockMonitor.exe` shows the last 60 seconds of:
 
-- set and effective core clock, power channel 18 with the row 16 value as a dashed line, core voltage and temperatures;
+- set and effective core clock, power channel 18 with the row 16 value as a dashed line, core current (channel 19)
+  with the row 13 limit as a dashed line, core voltage and temperatures;
 - every limiter flag, now and as a share of that minute;
 - voltage controller registers and all power channels.
 
-Hover over a chart to read the time and values at that point; the clock chart also shows effective / set. The APPLY and
-STOCK buttons run `Set-Row16.ps1` in a console window and pause the readings until you close it. The mVolt+ settings
-line is read from `mVolt+.exe` in your `Downloads` folder, if it is there.
+Both limits are read from the running VBIOS at start and after a row 16 change; press RE-READ LIMITS after changing
+settings in mVolt+. Hover over a chart to read the time and values at that point; the clock chart also shows
+effective / set. The APPLY and STOCK buttons run `Set-Row16.ps1` in a console window and pause the readings until you
+close it. The mVolt+ settings line is read from `mVolt+.exe` in your `Downloads` folder, if it is there.
+
+The flags are shown as the driver reports them. `nvml IDLE` can be set under full load: on this card the driver
+reports it whenever no other limiter is active, so it does not mean the GPU is idle.
 
 ## Logging
 
@@ -83,11 +94,11 @@ only samples with a set clock of 1000 MHz or more. `run` ends when the program e
 program after that time. Stop logging before changing row 16.
 
 Each row holds the time, set and effective clocks, the raw limiter bitmasks and each flag, temperatures, voltage
-controller registers, every power channel, the running row 16 value, driver and VBIOS version, and the mVolt+ settings.
-The `event` column records failed reads, marks, program start and exit, and row 16 changes made from
+controller registers, every power channel, the running row 13 and row 16 values, driver and VBIOS version, and the
+mVolt+ settings. The `event` column records failed reads, marks, program start and exit, and row 16 changes made from
 the window; `label` names the segment. An empty cell means the value was not read. Sampling is about 5 per second
 by default, so short events can be missed. Each row is written to disk at once, to keep it if the system hangs.
-On other cards logging works without the controller registers and the row 16 value.
+On other cards logging works without the controller registers and the row 13 and row 16 values.
 
 ## Research scripts
 
@@ -98,6 +109,7 @@ On other cards logging works without the controller registers and the row 16 val
 | `Read-Power.ps1` | Per-channel driver power monitor |
 | `Read-Vrm.ps1` | uP9512R register reads over the GPU's I2C bus |
 | `Run-Row16Test.ps1` | The same loads at any row 16 value, for before / after comparisons (uses FurMark 2) |
+| `Run-FurMarkSweep.ps1` | FurMark 2 1080p benchmark score and effective clock at a series of row 16 values, with the same mVolt+ settings each time |
 
 They write to `research/logs/`, which is not committed.
 

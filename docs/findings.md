@@ -29,12 +29,34 @@ identical settings, a GPU restart before each phase and the running VBIOS verifi
 | FurMark 800x600 | 83.9 % | 75.6 % | 31 % to 60 % |
 
 4/0/0, 4/8/4 and FurMark 800x600 behaved as predicted. FurMark 400x300 was not judged, and 4/0/4 was already fully
-slowed. The author then raised the row to 45 W, which removes the effective clock throttle seen before. That is a bench
-observation; no logs were captured for it.
+slowed.
+
+## Raising row 16: FurMark sweep
+
+Logged on 2 December 2026 with `research/Run-FurMarkSweep.ps1`: the FurMark 2.10.2 1080p benchmark preset (60 s) at
+each row 16 value, mVolt+ core +0 MHz, memory +1250 MHz, power 192 %, XOC on, NVVDD OCP 250 A, settings reapplied and
+checked after each change, every run started at or below 40 °C. One run per value; medians over samples under load.
+
+| Row 16 | Score | Effective / set | HW thermal share | Channel 18 median |
+|---|---|---|---|---|
+| 34 W | 4219 | 1442 / 2032 MHz (70.0 %) | 86.5 % | 33.0 W |
+| 37.5 W (stock) | 4408 | 1534 / 2047 MHz (74.0 %) | 78.4 % | 33.9 W |
+| 40 W | 4534 | 1578 / 2047 MHz (76.3 %) | 67.2 % | 35.3 W |
+| 42.5 W | 4787 | 1722 / 2047 MHz (83.0 %) | 49.5 % | 37.2 W |
+| 45 W | 5055 | 1895 / 2047 MHz (91.3 %) | 20.8 % | 38.6 W |
+| 50 W | 5197 | 2036 / 2047 MHz (98.0 %) | 0.8 % | 40.5 W |
+
+GPU temperature stayed at or below 56 °C (hotspot 73 °C) in every run. From stock to 50 W, the reported board power
+rose from 100 W to 119 W and channel 19 from 120 A to 141 A.
+
+**50 W was not stable.** It completed in 2 of 4 attempts. In the other two, the GPU dropped off the bus near the end of
+the run: once it stayed lost until Windows was restarted, once Windows reset by itself about 35 s later. No regulator
+fault flag was set beforehand. A profile with a +150 MHz core offset failed the same way at 50 W after 32 s, at about
+2165 MHz effective and 149 A. Every run from 34 W to 45 W passed; 55 W was not tested.
 
 ## Not established
 
-- The purpose of row 16. It may protect the voltage regulator.
+- The purpose of row 16. It may protect the voltage regulator; the 50 W failures fit that, but do not prove it.
 - What channel 18 measures. Under compute loads it read about a quarter of channel 19; under FurMark the ratio varied.
 - Its reaction time and release level. Readings sometimes exceeded the limit.
 - The role of row 17 (32.5 W, same channel).

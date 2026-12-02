@@ -5,7 +5,8 @@
 // START LOG records the samples to logs\*.csv (Cli.cs builds the console tool, effclock.exe). Changing row 16 is done by
 // Set-Row16.ps1 (next to the exe, or in ..\tools) in its own console, with its confirmation and verification.
 // Build: Build.ps1 (C# 5, .NET Framework compiler shipped with Windows).
-// Only for the EVGA GeForce RTX 3050 XC GAMING (08G-P5-3553-KR): I2C port 2 / address 0x25, power channel 18, VBIOS 94.06.37.00.ed row 16 offset.
+// Only for the EVGA GeForce RTX 3050 XC GAMING (08G-P5-3553-KR): I2C port 2 / address 0x25, power channels 18 and 19, VBIOS 94.06.37.00.ed
+// row 13 and row 16 offsets.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -35,7 +36,11 @@ namespace EffClockMonitor
         public List<Channel> Channels = new List<Channel>();
         public int Faults = -1, PhaseOcl = -1, Iout = -1; public double Vout = double.NaN;
         public double Ch18 { get { foreach (Channel c in Channels) if (c.Index == 18) return c.W; return double.NaN; } }
+        public double Ch19A { get { foreach (Channel c in Channels) if (c.Index == 19) return c.A; return double.NaN; } }
     }
+
+    // Rated values of two threshold rows in the running VBIOS, NaN if not read.
+    sealed class Limits { public double Row13A = double.NaN, Row16W = double.NaN; }
 
     static class Gpu
     {
@@ -155,18 +160,28 @@ namespace EffClockMonitor
             }
             return s;
         }
-        // Row 16 rated value of the running VBIOS image in watts, NaN if the image is not the expected size.
-        public static double Row16()
+        // One read of the running VBIOS image: row 13 (core current, channel 19) and row 16 (channel 18).
+        // A value stays NaN if the image or the row does not look as expected.
+        public static Limits ReadLimits()
         {
-            if (!Supported) return double.NaN;
+            Limits limits = new Limits();
+            if (!Supported) return limits;
             ImageFn get = Fn<ImageFn>(0xFC13EE11);
             Image i = new Image(); i.version = 0x00020010; i.size = 0xFA000; i.buffer = Marshal.AllocHGlobal(0xFA000);
             try
             {
-                if (get(gpu, ref i) != 0 || i.size != 565760) return double.NaN;
-                return (uint)Marshal.ReadInt32(i.buffer, 0x8814B) / 1000.0;
+                if (get(gpu, ref i) != 0 || i.size != 565760) return limits;
+                limits.Row13A = Row(i.buffer, 0x88070, 0x10, 19);
+                limits.Row16W = Row(i.buffer, 0x88145, 0x05, 18);
+                return limits;
             }
             finally { Marshal.FreeHGlobal(i.buffer); }
+        }
+        // A row starts with its class / unit byte and power channel; the rated value (mW or mA) follows 6 bytes in.
+        static double Row(IntPtr image, int at, int head, int channel)
+        {
+            if (Marshal.ReadByte(image, at) != head || Marshal.ReadByte(image, at + 1) != channel) return double.NaN;
+            return (uint)Marshal.ReadInt32(image, at + 6) / 1000.0;
         }
     }
 
@@ -228,7 +243,7 @@ namespace EffClockMonitor
         static void Header(List<int> found)
         {
             channels = found;
-            List<string> h = new List<string> { "time", "elapsed_s", "event", "label", "card", "driver", "vbios", "row16_w", "mvolt",
+            List<string> h = new List<string> { "time", "elapsed_s", "event", "label", "card", "driver", "vbios", "row16_w", "row13_a", "mvolt",
                 "gpc_set_mhz", "gpc_eff_mhz", "eff_set_pct", "xbar_set_mhz", "xbar_eff_mhz", "video_set_mhz", "video_eff_mhz",
                 "driver_v", "board_w_reported", "nvml_reasons", "nvapi_perf_decrease" };
             foreach (string name in Program.FlagNames)
@@ -240,14 +255,14 @@ namespace EffClockMonitor
             foreach (string[] e in pending) PutEvent(e);
             pending.Clear();
         }
-        public static void Write(Sample s, string[] context, double row16)
+        public static void Write(Sample s, string[] context, Limits limits)
         {
             lock (gate)
             {
                 if (writer == null) return;
                 if (channels == null) { List<int> found = new List<int>(); foreach (Channel c in s.Channels) found.Add(c.Index); Header(found); }
                 List<string> r = new List<string> { Now(), N(clock.Elapsed.TotalSeconds), "", Q(Label),
-                    Q(context[0]), Q(context[1]), Q(context[2]), N(row16), Q(context[3]),
+                    Q(context[0]), Q(context[1]), Q(context[2]), N(limits.Row16W), N(limits.Row13A), Q(context[3]),
                     N(s.SetMhz), N(s.EffMhz), s.SetMhz > 0 ? N(100 * s.EffMhz / s.SetMhz) : "", N(s.XbarSet), N(s.XbarEff), N(s.VideoSet), N(s.VideoEff),
                     N(s.DriverV), N(s.BoardW), s.MaskValid ? "0x" + s.Mask.ToString("X") : "", s.DecreaseValid ? "0x" + s.Decrease.ToString("X") : "" };
                 bool[] f = Program.Flags(s);
@@ -286,6 +301,8 @@ namespace EffClockMonitor
         public string Title = "", Unit = "";
         public double MinSpan = 1, Step = 1;
         public double Limit = double.NaN;
+        public string LimitName = "";
+        public double LimitFloor = 100;                      // a limit up to this value is always drawn to scale
         public bool ShowRatio;                               // hover box: second series as a share of the first
         internal double HoverX = double.NaN;                // mouse position over the plot, NaN when outside
         readonly List<DateTime> times = new List<DateTime>();
@@ -349,7 +366,7 @@ namespace EffClockMonitor
             dc.DrawRectangle(B("#0A0E12"), new Pen(B("#233039"), 1), area);
             double lo = double.MaxValue, hi = double.MinValue;
             foreach (Series s in All) foreach (double v in s.Values) if (!double.IsNaN(v)) { lo = Math.Min(lo, v); hi = Math.Max(hi, v); }
-            bool showLimit = !double.IsNaN(Limit) && Limit <= Math.Max(100, 2 * hi);
+            bool showLimit = !double.IsNaN(Limit) && Limit <= Math.Max(LimitFloor, 2 * hi);
             if (showLimit) { lo = Math.Min(lo, Limit); hi = Math.Max(hi, Limit); }
             if (lo > hi) { lo = 0; hi = MinSpan; }
             lo = Math.Floor(lo / Step) * Step; hi = Math.Ceiling(hi / Step) * Step;
@@ -372,13 +389,13 @@ namespace EffClockMonitor
                 Text(dc, label, s.Color, x, 2, true); x -= label.Length * 6.1 + 16;
             }
             dc.PushClip(new RectangleGeometry(area));
-            if (!double.IsNaN(Limit) && !showLimit) Text(dc, "row16 " + Limit.ToString("0.0", CultureInfo.InvariantCulture) + " (off scale)", B("#FF5A4E"), area.Left + 4, area.Top + 2, false);
+            if (!double.IsNaN(Limit) && !showLimit) Text(dc, LimitName + " " + Limit.ToString("0.0", CultureInfo.InvariantCulture) + " (off scale)", B("#FF5A4E"), area.Left + 4, area.Top + 2, false);
             if (showLimit)
             {
                 Pen p = new Pen(B("#FF5A4E"), 1.2) { DashStyle = DashStyles.Dash };
                 double y = area.Bottom - (Limit - lo) / (hi - lo) * area.Height;
                 dc.DrawLine(p, new Point(area.Left, y), new Point(area.Right, y));
-                Text(dc, "row16 " + Limit.ToString("0.0", CultureInfo.InvariantCulture), B("#FF5A4E"), area.Left + 4, y - 13, false);
+                Text(dc, LimitName + " " + Limit.ToString("0.0", CultureInfo.InvariantCulture), B("#FF5A4E"), area.Left + 4, y - 13, false);
             }
             foreach (Series s in All)
             {
@@ -433,6 +450,9 @@ namespace EffClockMonitor
             <TextBox x:Name='Target' Width='56' Text='45' Background='#05080A' Foreground='#EAF4FA' BorderBrush='#39505C' VerticalContentAlignment='Center' CaretBrush='#EAF4FA'/><TextBlock Text=' W  ' VerticalAlignment='Center'/>
             <Button x:Name='Apply' Content='APPLY' IsEnabled='False'/><Button x:Name='Stock' Content='STOCK 37.5' Margin='6,0,0,0' IsEnabled='False'/></StackPanel>
           <TextBlock Style='{StaticResource Key}' TextWrapping='Wrap' Margin='0,5,0,0' Text='Restarts the GPU. Raising may remove regulator protection. Reload mVolt+ settings afterwards.'/>
+          <StackPanel Orientation='Horizontal' Margin='0,5,0,0'><TextBlock Style='{StaticResource Head}' Margin='0' VerticalAlignment='Center' Text='ROW 13  core current limit  '/>
+            <TextBlock x:Name='Row13' FontSize='15' Foreground='#EAF4FA' VerticalAlignment='Center' Text='--- A' Width='62'/>
+            <Button x:Name='Reread' Content='RE-READ LIMITS' Padding='8,1' IsEnabled='False' ToolTip='Reads the running VBIOS again, for example after changing the core current limit in mVolt+'/></StackPanel>
         </StackPanel></Border>
         <Border DockPanel.Dock='Top' Style='{StaticResource Panel}'><StackPanel><TextBlock Style='{StaticResource Head}' Text='LIMITER FLAGS          now   share of last 60 s'/><TextBlock x:Name='Flags'/></StackPanel></Border>
         <Border DockPanel.Dock='Top' Style='{StaticResource Panel}'><StackPanel><TextBlock Style='{StaticResource Head}' Text='VOLTAGE CONTROLLER'/><TextBlock x:Name='Vrm'/></StackPanel></Border>
@@ -446,11 +466,12 @@ namespace EffClockMonitor
         static FrameworkElement root;
         static T Find<T>(string name) where T : class { return root.FindName(name) as T; }
         static readonly Dictionary<string, TextBlock> readouts = new Dictionary<string, TextBlock>();
-        static Plot clockPlot, powerPlot, voltPlot, tempPlot;
+        static Plot clockPlot, powerPlot, currentPlot, voltPlot, tempPlot;
+        static Plot[] Plots { get { return new[] { clockPlot, powerPlot, currentPlot, voltPlot, tempPlot }; } }
         static readonly Queue<bool[]> flagHistory = new Queue<bool[]>();
         static readonly DateTime[] lastSeen = new DateTime[32];
         static volatile bool paused, quit, rowRequested = true;
-        static double row16 = double.NaN; static volatile string settings = ""; static int settingsBusy;
+        static volatile Limits limits = new Limits(); static volatile string settings = ""; static int settingsBusy;
         internal static string LogFolder { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logs"); } }
         static string[] Context() { return new[] { Gpu.CardId, Gpu.Driver, Gpu.Vbios, settings }; }
         static Process job;
@@ -475,7 +496,7 @@ namespace EffClockMonitor
         {
             root = (FrameworkElement)XamlReader.Parse(Xaml);
             System.Windows.Controls.Primitives.UniformGrid strip = Find<System.Windows.Controls.Primitives.UniformGrid>("Strip");
-            foreach (string name in new[] { "EFF/SET %", "GPC SET MHz", "GPC EFF MHz", "CH18 W", "VOUT V", "IOUT raw", "HOTSPOT C", "BOARD W*" })
+            foreach (string name in new[] { "EFF/SET %", "GPC SET MHz", "GPC EFF MHz", "CH18 W", "CH19 A", "VOUT V", "HOTSPOT C", "BOARD W*" })
             {
                 StackPanel p = new StackPanel();
                 p.Children.Add(new TextBlock { Text = name, Style = (Style)((Grid)root).Resources["Key"] });
@@ -485,13 +506,15 @@ namespace EffClockMonitor
             }
             clockPlot = new Plot { Title = "GPC CLOCK", Unit = "MHz", MinSpan = 500, Step = 250, ShowRatio = true };
             clockPlot.Add("set", "#7C93A3"); clockPlot.Add("eff", "#7CFF6B");
-            powerPlot = new Plot { Title = "POWER CHANNEL 18", Unit = "W", MinSpan = 20, Step = 5 };
+            powerPlot = new Plot { Title = "POWER CHANNEL 18", Unit = "W", MinSpan = 20, Step = 5, LimitName = "row16" };
             powerPlot.Add("ch18", "#FFC247");
+            currentPlot = new Plot { Title = "CORE CURRENT CHANNEL 19", Unit = "A", MinSpan = 50, Step = 25, LimitName = "row13", LimitFloor = 150 };
+            currentPlot.Add("ch19", "#C79BFF");
             voltPlot = new Plot { Title = "CORE VOLTAGE", Unit = "V", MinSpan = 0.2, Step = 0.05 };
             voltPlot.Add("driver", "#7C93A3"); voltPlot.Add("vrm", "#3FD0C9");
             tempPlot = new Plot { Title = "TEMPERATURE", Unit = "C", MinSpan = 20, Step = 5 };
             tempPlot.Add("gpu", "#6BB8FF"); tempPlot.Add("hotspot", "#FF7AA2");
-            foreach (Plot p in new[] { clockPlot, powerPlot, voltPlot, tempPlot }) Find<System.Windows.Controls.Primitives.UniformGrid>("Plots").Children.Add(p);
+            foreach (Plot p in Plots) Find<System.Windows.Controls.Primitives.UniformGrid>("Plots").Children.Add(p);
             Find<TextBlock>("Status").Text = "* reported board power; about half of actual on this shunt-modded card.  Sampling 5 Hz: short events can be missed.";
         }
 
@@ -504,9 +527,10 @@ namespace EffClockMonitor
             readouts["EFF/SET %"].Foreground = Hex(loaded && (ratio < 97 || f[6]) ? "#FFC247" : "#7CFF6B");
             readouts["GPC SET MHz"].Text = F(s.SetMhz, "0"); readouts["GPC EFF MHz"].Text = F(s.EffMhz, "0");
             readouts["CH18 W"].Text = F(s.Ch18, "0.0"); readouts["VOUT V"].Text = F(s.Vout, "0.00");
-            readouts["IOUT raw"].Text = s.Iout < 0 ? "-" : s.Iout.ToString(Inv);
+            readouts["CH19 A"].Text = F(s.Ch19A, "0.0");
+            readouts["CH19 A"].Foreground = Hex(s.Ch19A >= 0.98 * limits.Row13A ? "#FFC247" : "#EAF4FA");   // within 2% of the limit
             readouts["HOTSPOT C"].Text = F(s.Temps[1], "0.0"); readouts["BOARD W*"].Text = F(s.BoardW, "0.0");
-            clockPlot.Push(s.SetMhz, s.EffMhz); powerPlot.Push(s.Ch18); voltPlot.Push(s.DriverV, s.Vout); tempPlot.Push(s.Temps[0], s.Temps[1]);
+            clockPlot.Push(s.SetMhz, s.EffMhz); powerPlot.Push(s.Ch18); currentPlot.Push(s.Ch19A); voltPlot.Push(s.DriverV, s.Vout); tempPlot.Push(s.Temps[0], s.Temps[1]);
 
             flagHistory.Enqueue(f); while (flagHistory.Count > Plot.Points) flagHistory.Dequeue();
             TextBlock flags = Find<TextBlock>("Flags"); flags.Inlines.Clear();
@@ -524,7 +548,7 @@ namespace EffClockMonitor
                 "0x" + s.Faults.ToString("X2"), (s.Faults & 7) + 1, "0x" + s.PhaseOcl.ToString("X2"), s.Iout, F(s.Vout, "0.00"));
             StringBuilder table = new StringBuilder(" ch rail        W        A        V");
             foreach (Channel c in s.Channels) table.AppendFormat(Inv, "\n{0}{1,2} {2,4} {3,8:0.00} {4,8:0.00} {5,8:0.000}", c.Index == 18 ? ">" : " ", c.Index, c.Rail, c.W, c.A, c.V);
-            table.AppendFormat(Inv, "\n\nxbar  {0,6:0} / {1,6:0} MHz\nvideo {2,6:0} / {3,6:0} MHz  (set / eff)", s.XbarSet, s.XbarEff, s.VideoSet, s.VideoEff);
+            table.AppendFormat(Inv, "\nxbar {0:0}/{1:0}  video {2:0}/{3:0} MHz (set/eff)", s.XbarSet, s.XbarEff, s.VideoSet, s.VideoEff);
             Find<TextBlock>("Power").Text = table.ToString();
             TextBlock badge = Find<TextBlock>("Badge");
             if (f[3] || f[6]) { badge.Text = "HW SLOWDOWN"; badge.Foreground = Hex("#FF5A4E"); }
@@ -535,13 +559,15 @@ namespace EffClockMonitor
         static void ShowCard()
         {
             Find<TextBlock>("Id").Text = Gpu.CardId + (Gpu.Supported ? "  VBIOS 94.06.37.00.ed  uP9512R @ i2c2:0x25" : "  UNSUPPORTED CARD: controller reads and row 16 control are off");
-            Find<Button>("Apply").IsEnabled = Find<Button>("Stock").IsEnabled = Gpu.Supported && job == null;
+            Find<Button>("Apply").IsEnabled = Find<Button>("Stock").IsEnabled = Find<Button>("Reread").IsEnabled = Gpu.Supported && job == null;
         }
 
-        static void ShowRow16(double watts)
+        static void ShowLimits(Limits read)
         {
-            Find<TextBlock>("Row16").Text = double.IsNaN(watts) ? "unknown" : F(watts, "0.0") + " W";
-            powerPlot.Limit = watts;
+            Find<TextBlock>("Row16").Text = double.IsNaN(read.Row16W) ? "unknown" : F(read.Row16W, "0.0") + " W";
+            Find<TextBlock>("Row13").Text = double.IsNaN(read.Row13A) ? "unknown" : F(read.Row13A, "0.#") + " A";
+            powerPlot.Limit = read.Row16W; currentPlot.Limit = read.Row13A;
+            powerPlot.InvalidateVisual(); currentPlot.InvalidateVisual();
         }
 
         internal static string MVoltSettings()
@@ -574,9 +600,15 @@ namespace EffClockMonitor
                 try
                 {
                     if (!open) { Gpu.Open(); open = true; rowRequested = true; }
-                    if (rowRequested) { double row = Gpu.Row16(); row16 = row; rowRequested = false; ui.BeginInvoke(new Action(delegate { ShowCard(); ShowRow16(row); })); }
+                    if (rowRequested)
+                    {
+                        rowRequested = false;
+                        Limits read = Gpu.ReadLimits(); limits = read;
+                        Recorder.Event(string.Format(Inv, "limits read: row 13 {0} A, row 16 {1} W", F(read.Row13A, "0.###"), F(read.Row16W, "0.###")));
+                        ui.BeginInvoke(new Action(delegate { ShowCard(); ShowLimits(read); }));
+                    }
                     Sample s = Gpu.Read();
-                    Recorder.Write(s, Context(), row16);
+                    Recorder.Write(s, Context(), limits);
                     ui.BeginInvoke(new Action(delegate { if (!paused) Show(s); }));
                     if (DateTime.Now >= nextSettings && Interlocked.CompareExchange(ref settingsBusy, 1, 0) == 0)
                     {
@@ -618,9 +650,9 @@ namespace EffClockMonitor
             if (script == null) { status.Text = "Set-Row16.ps1 not found next to the exe or in ..\\tools."; return; }
             string arguments = "/c powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" -Watts " + watts.ToString(Inv) + " & pause";
             Recorder.Event("row 16 change started: " + watts.ToString(Inv) + " W requested");
-            row16 = double.NaN; paused = true;
+            limits = new Limits(); paused = true;
             job = Process.Start(new ProcessStartInfo("cmd.exe", arguments) { UseShellExecute = false });
-            Find<Button>("Apply").IsEnabled = Find<Button>("Stock").IsEnabled = false;
+            Find<Button>("Apply").IsEnabled = Find<Button>("Stock").IsEnabled = Find<Button>("Reread").IsEnabled = false;
             Find<TextBlock>("Badge").Text = "CHANGING ROW 16"; Find<TextBlock>("Badge").Foreground = Hex("#FFC247");
             status.Text = "Answer in the console window; press a key there when it finishes. Telemetry is paused.";
         }
@@ -650,7 +682,7 @@ namespace EffClockMonitor
         {
             const int width = 1280, height = 840;
             root.Measure(new Size(width, height)); root.Arrange(new Rect(0, 0, width, height)); root.UpdateLayout();
-            Gpu.Open(); ShowCard(); ShowRow16(Gpu.Row16()); Find<TextBlock>("Settings").Text = MVoltSettings();
+            Gpu.Open(); ShowCard(); limits = Gpu.ReadLimits(); ShowLimits(limits); Find<TextBlock>("Settings").Text = MVoltSettings();
             for (int i = 0; i < 40; i++) { Show(Gpu.Read()); Thread.Sleep(100); }
             Gpu.Close(); root.UpdateLayout();
             RenderTargetBitmap bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(root);
@@ -671,15 +703,16 @@ namespace EffClockMonitor
                 Find<Button>("Apply").Click += delegate { ChangeRow16(Find<TextBox>("Target").Text); };
                 Find<Button>("Stock").Click += delegate { ChangeRow16("37.5"); };
                 Find<Button>("Log").Click += delegate { ToggleLog(); };
+                Find<Button>("Reread").Click += delegate { rowRequested = true; };
                 DispatcherTimer watch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
                 watch.Tick += delegate
                 {
                     ShowLog();
                     if (job == null || !job.HasExited) return;
                     job = null; Recorder.Event("row 16 job closed"); paused = false; rowRequested = true;
-                    foreach (Plot p in new[] { clockPlot, powerPlot, voltPlot, tempPlot }) p.Reset();
+                    foreach (Plot p in Plots) p.Reset();
                     flagHistory.Clear();
-                    Find<Button>("Apply").IsEnabled = Find<Button>("Stock").IsEnabled = true;
+                    Find<Button>("Apply").IsEnabled = Find<Button>("Stock").IsEnabled = Find<Button>("Reread").IsEnabled = true;
                     Find<TextBlock>("Status").Text = "Row 16 job finished. Reload your mVolt+ settings.";
                 };
                 Thread poller = new Thread(delegate() { Poll(window.Dispatcher); }) { IsBackground = true };
